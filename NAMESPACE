@@ -1,0 +1,6 @@
+import(adegenet)
+export(gl.anchors, gl.map.unassigned, gl.map.table, shorten_chrom)
+export(map_unassigned, map_by_ld, map_by_linkage, r2_matrix, validate_anchors)
+export(sim_panel, sim_cross)
+S3method(print, anchormap)
+S3method(plot, anchormap)

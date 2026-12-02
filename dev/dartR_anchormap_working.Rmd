@@ -1,0 +1,280 @@
+---
+title: "SNP Data Analysis with dartR + anchormap"
+author: "Your Name"
+date: "`r Sys.Date()`"
+output: html_document
+---
+
+## Introduction
+
+Loads a DArT SNP report into a genlight object (as in the original workflow), then uses
+SNPs that align uniquely to the Tifrunner groundnut genome as **anchors** to place the SNPs
+that have no physical position, using LD in the diversity panel.
+
+## 1. Setup
+
+```{r setup, message=FALSE}
+setwd("~/Downloads/SNP Data/")
+# install.packages("dartRverse")
+install.packages("/Users/jignacio/Library/Application Support/Claude/local-agent-mode-sessions/9c206b5e-fa84-493c-bab0-9211d7371a76/1be748b1-2718-46d6-84d4-9ccbea09214e/b7a774d9/outputs/anchormapR", repos = NULL, type = "source")   # or devtools::install()
+library(dartRverse)
+library(dartR)
+library(stringr)
+library(ggplot2)
+library(anchormap)
+```
+
+## 2. Read the DArT data
+
+```{r read, eval=TRUE}
+#gl <- gl.read.dart(filename = "Report_DBg19-2760_SNP_2.csv") # this doesn't work when running in Rmd, need to paste and run command in the console
+#save(gl, file = "gl.Rdata")
+load(file = "gl.Rdata")
+nLoc(gl); nInd(gl)
+```
+
+## 3. Quality control (as before)
+
+```{r qc}
+gl.report.callrate(gl)
+gl.report.maf(gl)
+gl.report.heterozygosity(gl)
+```
+
+Optional but recommended before LD estimation: drop poorly called / very rare SNPs.
+
+```{r filter}
+het_excess <- function(glp, f = 0.95) {
+  m  <- as.matrix(glp)
+  n0 <- colSums(m == 0, na.rm = TRUE)
+  n1 <- colSums(m == 1, na.rm = TRUE)
+  n2 <- colSums(m == 2, na.rm = TRUE)
+  n  <- n0 + n1 + n2
+  q  <- (n1 + 2 * n2) / (2 * n); p <- 1 - q
+  e1 <- 2 * p * q * (1 - f)                 # expected Aa frequency under F
+  pv <- pbinom(n1 - 1, n, e1, lower.tail = FALSE)   # P(X >= n1)
+  pv[!(p * q > 0)] <- 1                     # monomorphic
+  pv
+}
+
+pops <- seppop(gl)
+pmat <- sapply(pops, het_excess, f = 0.95)  # loci x pops
+padj <- apply(pmat, 2, p.adjust, method = "bonferroni")  # or "BH" if too strict
+bad  <- rowSums(padj < 0.05) > 0            # failing in any pop; use e.g. >= 2 for leniency
+
+gl.f <- gl.keep.loc(gl, loc.list = locNames(gl)[!bad])
+gl.f <- gl.filter.callrate(gl.f, threshold = 0.6, verbose = 0)
+gl.f <- gl.filter.maf(gl.f, threshold = 0.05, verbose = 0)
+nLoc(gl.f)
+
+# Extract the data into a dataframe.
+# The metrics are stored in gl@other$loc.metrics
+plot_data <- data.frame(
+  MAF = gl.f@other$loc.metrics$maf,
+  HetProp = gl.f@other$loc.metrics$FreqHets
+)
+
+# Create the scatter plot
+ggplot(plot_data, aes(x = MAF, y = HetProp)) +
+  geom_point(alpha = 0.5, color = "steelblue") +
+  labs(
+    title = "Scatter Plot of MAF vs Heterozygous Proportion",
+    x = "Minor Allele Frequency (MAF)",
+    y = "Heterozygous Proportion"
+  ) +
+  theme_minimal()
+```
+
+## 4. Anchors: SNPs with a physical position
+
+DArT stores one set of alignment columns per reference genome. Here we use the groundnut
+(Tifrunner) alignment; `ref` only needs to be a unique prefix.
+
+```{r anchors}
+anchors <- gl.anchors(gl.f, ref = "Cowpea", unique.only = TRUE, max.evalue = 1e-5)
+nrow(anchors)
+head(table(anchors$chrom), 25)    # unplaced scaffolds are dropped by min.anchors below
+```
+
+```{r map-deconstructed}
+.prep_anchors <- function(anchors, geno, min.anchors = 1) {
+  if (!all(c("marker", "chrom", "pos") %in% names(anchors)))
+    stop("anchors needs columns marker, chrom, pos")
+  a <- anchors[anchors$marker %in% rownames(geno), c("marker", "chrom", "pos")]
+  a$chrom <- as.character(a$chrom); a$pos <- as.numeric(a$pos)
+  a <- a[!is.na(a$chrom) & !is.na(a$pos), ]
+  keep <- names(which(table(a$chrom) >= min.anchors))
+  a <- a[a$chrom %in% keep, ]
+  if (!nrow(a)) stop("no usable anchors (check min.anchors and marker ids)")
+  rownames(a) <- NULL; a
+}
+
+ref = "Cowpea"
+method = "ld"
+population = "PANEL"
+unique.only = TRUE
+max.evalue = 1e-05
+min.anchors = 10
+add.metrics = TRUE
+verbose = 2
+resolve.ambiguous = TRUE
+anchors <- gl.anchors(gl, ref, unique.only, max.evalue)
+geno <- t(as.matrix(gl))
+rownames(geno) <- adegenet::locNames(gl)
+anchors <- .prep_anchors(anchors, geno, min.anchors)
+unassigned <- setdiff(rownames(geno), anchors$marker)
+if (verbose >= 1) 
+    message("Anchors: ", nrow(anchors), " | to place: ", 
+        length(unassigned))
+res <- if (method == "ld") 
+    map_by_ld(geno, anchors, unassigned, null.q = 0.2, min.anchors = min.anchors, resolve.ambiguous = TRUE) else map_by_linkage(geno, anchors, population, unassigned, 
+    min.anchors = min.anchors)
+res$map <- gl.map.table(res, adegenet::locNames(gl))
+if (add.metrics) {
+    mm <- res$map[match(adegenet::locNames(gl), res$map$marker), 
+        ]
+    gl@other$loc.metrics$MapChrom <- mm$chrom
+    gl@other$loc.metrics$MapPos <- mm$pos_bp
+    gl@other$loc.metrics$MapSource <- mm$source
+    gl@other$loc.metrics$MapStatus <- mm$status
+}
+res$gl <- gl
+if (verbose >= 1) 
+    print(res)
+res
+```
+
+## 5. Place the unassigned SNPs
+
+The groundnut panel is a diversity panel of (mostly) inbred lines, so LD is used
+(`method = "ld"`). For a biparental population use `method = "linkage", population = "RIL"`
+(or "F2", "BC", "DH").
+
+```{r map}
+res <- gl.map.unassigned(gl.f, ref = "Cowpea", method = "ld", null.q = 0.80, margin = 0.05, top.k = 2,
+                         min.anchors = 10, resolve.ambiguous = TRUE)       # ignore scaffolds with < 20 anchors
+res
+head(res$placements)
+```
+
+```{r plots, fig.height=6}
+res_plot <- res
+nums <- as.integer(str_extract(res_plot$map$chrom, "(?<=chromosome )\\d+"))
+res_plot$map$chrom <- coalesce(sprintf("chr%02d", nums), res_plot$map$chrom)
+res_plot$map$chrom <- factor(res_plot$map$chrom, levels = sort(unique(res_plot$map$chrom)))
+nums <- as.integer(str_extract(res_plot$anchor_map$chrom, "(?<=chromosome )\\d+"))
+res_plot$anchor_map$chrom <- coalesce(sprintf("chr%02d", nums), res_plot$anchor_map$chrom)
+res_plot$anchor_map$chrom <- factor(res_plot$anchor_map$chrom, levels = sort(unique(res_plot$anchor_map$chrom)))
+nums <- as.integer(str_extract(res_plot$placements$chrom, "(?<=chromosome )\\d+"))
+res_plot$placements$chrom <- coalesce(sprintf("chr%02d", nums), res_plot$placements$chrom)
+plot(res_plot, "decay")     # LD decay among anchors with fitted curve
+plot(res_plot, "map", chrom.order = sprintf("chr%02d", 1:11))      # anchors (grey) and placed SNPs (red) per chromosome
+plot(res_plot, "scores")    # chromosome score by status
+```
+
+Placement summary by chromosome:
+
+```{r summary}
+res$placements$chromosome <- str_replace(
+  str_extract(res$placements$chrom, "chromosome (\\d+)"),
+  "chromosome ",
+  "chr"
+)
+
+res$placements$second_chromosome <- str_replace(
+  str_extract(res$placements$second_chrom, "chromosome (\\d+)"),
+  "chromosome ",
+  "chr"
+)
+
+table(res$placements$chromosome, res$placements$status, useNA = "ifany")
+
+amb <- subset(res$placements, status == "ambiguous")
+sort(table(paste(amb$chromosome, amb$second_chromosome)), decreasing = TRUE)[1:11]
+summary(amb$chrom_score - amb$second_score)
+```
+
+## 6. Use the new map
+
+`res$map` has every SNP (anchors + inferred). `res$gl` is the genlight with `MapChrom`,
+`MapPos`, `MapSource` and `MapStatus` added to `gl@other$loc.metrics`.
+
+```{r use}
+head(res$map)
+gl.map <- res$gl
+table(gl.map@other$loc.metrics$MapSource, useNA = "ifany")
+
+# Keep only SNPs with a (known or inferred) position and look at the MAF vs. Het plot
+lm <- gl.map@other$loc.metrics
+ggplot(data.frame(MAF = lm$maf, HetProp = lm$FreqHets, Source = lm$MapSource),
+       aes(MAF, HetProp, colour = Source)) +
+  geom_point(alpha = 0.4) + theme_minimal()
+
+write.csv(res$map, "snp_map_anchormap.csv", row.names = FALSE)
+```
+
+## 7. Tuning
+
+- Stricter placement: raise `null.q` (default 0.99), or set `min.r2`; widen `margin`.
+- Allotetraploid homeologs (A/B subgenomes) can align to the wrong subgenome; keep
+  `unique.only = TRUE` and check `status == "ambiguous"` SNPs.
+- Mean-heterozygosity is low (inbred lines), so 0/1/2 dosage r² is appropriate.
+
+```{r tuning}
+geno <- t(as.matrix(gl.f)); rownames(geno) <- locNames(gl.f)
+anc  <- gl.anchors(gl.f, "Cowpea")
+nums <- as.integer(str_extract(anc$chrom, "(?<=chromosome )\\d+"))
+anc$chrom <- coalesce(sprintf("chr%02d", nums), anc$chrom)
+set.seed(1)
+test   <- sample(anc$marker, round(0.2 * nrow(anc)))
+anc.tr <- anc[!anc$marker %in% test, ]
+keep   <- names(which(table(anc.tr$chrom) >= 20))
+test   <- test[anc$chrom[match(test, anc$marker)] %in% keep]
+truth  <- anc[match(test, anc$marker), ]
+
+scan <- do.call(rbind, lapply(c(0.1, 0.2, 0.3, 0.4, 0.5,0.6,0.7,0.8,0.9, 0.95, 0.99, 0.995, 0.999), function(q) {
+  p  <- map_by_ld(geno, anc.tr, unassigned = test, null.q = q, min.anchors = 20, top.k = 2)$placements
+  a  <- p$status == "assigned"
+  data.frame(null.q = q, assigned = mean(a), ambiguous = mean(p$status == "ambiguous"),
+             precision = mean(p$chrom[a] == truth$chrom[a]),
+             med.err.Mb = median(abs(p$pos_bp[a] - truth$pos[a])) / 1e6)
+}))
+scan
+```
+```{r}
+p <- map_by_ld(geno, anc.tr, unassigned = test, null.q = 0.10, min.anchors = 20, top.k = 1)$placements
+a <- p$status == "assigned"
+wrong <- a & p$chrom != truth$chrom
+table(truth = truth$chrom[wrong], called = p$chrom[wrong])
+dim(truth)
+maf <- gl.f@other$loc.metrics$maf[match(test, locNames(gl.f))]
+tapply(p$status == "assigned", cut(maf, c(0, .05, .1, .2, .5)), mean)
+```
+```{r}
+stopifnot(identical(p$marker, test))
+d <- sapply(seq_along(test), function(i) {
+  a <- anc.tr[anc.tr$chrom == truth$chrom[i], ]
+  min(abs(a$pos - truth$pos[i]))
+})
+tapply(p$status == "assigned", cut(d / 1e6, c(0, .1, .5, 1, 2, 5, Inf)), mean)
+res$ld_model[c("baseline", "a", "d0")]
+```
+```{r}
+# 1. Is the tentative top candidate for ambiguous markers any good?
+p <- map_by_ld(geno, anc.tr, unassigned = test, null.q = 0.8, top.k = 2,
+               min.anchors = 20, resolve.ambiguous = TRUE)$placements
+amb <- p$status == "ambiguous"
+mean(p$chrom[amb] == truth$chrom[amb])
+
+# 2. Does a smaller margin keep precision? (margin is in r^2 units, default 0.1)
+for (m in c(0.1, 0.05, 0.03, 0.01)) {
+  p <- map_by_ld(geno, anc.tr, unassigned = test, null.q = 0.8, top.k = 2,
+                 margin = m, min.anchors = 20)$placements
+  a <- p$status == "assigned"
+  cat(m, mean(a), mean(p$status == "ambiguous"), mean(p$chrom[a] == truth$chrom[a]), "\n")
+}
+```
+
+```{r session}
+sessionInfo()
+```

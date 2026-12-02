@@ -1,0 +1,364 @@
+---
+title: "Placing unmapped DArT SNPs with anchormap"
+author: "John Carlos Ignacio"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_depth: 2
+    toc_float: true
+    code_folding: hide
+params:
+  data_dir: "~/Downloads/SNP Data/"   # folder with the DArT report / cached genlight
+  dart_csv: "Report_DBg19-2760_SNP_2.csv"
+  gl_cache: "gl.Rdata"                # genlight saved once from the console (see section 2)
+  out_dir: "anchormap_output"
+  ref: "Cowpea"                       # reference genome used for anchors (prefix is enough)
+  unique_only: true                   # anchors must align to a single place
+  max_evalue: 0.00001
+  het_f: 0.95                         # inbreeding coefficient for the heterozygosity filter
+  callrate: 0.6
+  maf: 0.05
+  min_anchors: 10                     # chromosomes/scaffolds with fewer anchors are ignored
+  null_q: 0.8
+  top_k: 2
+  margin: 0.05
+  resolve_ambiguous: true             # give ambiguous SNPs a tentative position (flagged)
+  validate: true                      # run the hold-out validation (section 8, ~minutes)
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE,
+                      fig.width = 8, fig.height = 5, dpi = 110)
+suppressPackageStartupMessages({
+  library(dartRverse); library(dartR); library(ggplot2); library(anchormap)
+})
+```
+
+# 1. Overview
+
+DArT SNP reports give a **physical position** only for SNPs whose flanking sequence aligns
+to a reference genome. This document places the remaining SNPs, using **linkage
+disequilibrium (LD)** with the SNPs that do have a position (the **anchors**):
+
+1. Read the DArT report into a `genlight` object and run the usual QC.
+2. Filter SNPs (heterozygosity excess, call rate, MAF).
+3. Take SNPs that align uniquely to the chosen reference as anchors.
+4. For every other SNP, find the chromosome with the strongest LD to its anchors and estimate
+   a position from the LD-decay curve.
+5. Check the settings by **hiding known anchors** and re-placing them (hold-out validation).
+6. Export the combined map.
+
+The data are a diversity panel of (mostly) inbred lines, so the LD method
+(`method = "ld"`) is used. For a biparental population (F2, BC, DH, RIL) use
+`method = "linkage", population = "RIL"` instead (see `docs/PARAMETERS.md`).
+
+**Requirements:** R >= 4.0, the `dartRverse`/`dartR` packages, and this package
+(`install.packages("path/to/anchormapR", repos = NULL, type = "source")` or
+`devtools::install("path/to/anchormapR")`). All settings are in the `params:` block at the top;
+knit with `rmarkdown::render("dartR_anchormap.Rmd", params = list(ref = "Groundnut"))` to change them.
+
+# 2. Read the DArT data
+
+`gl.read.dart()` can fail when called from inside an Rmd, so read the report **once from the
+console** and save it; this document then loads the cached object.
+
+```{r read-instructions, eval=FALSE}
+# Run once in the console, in the folder that holds the report:
+gl <- gl.read.dart(filename = "Report_DBg19-2760_SNP_2.csv")
+save(gl, file = "gl.Rdata")
+```
+
+```{r read}
+cache <- file.path(params$data_dir, params$gl_cache)
+if (!file.exists(cache))
+  stop("Cached genlight not found: ", cache, ". Create it from the console (see above).")
+load(cache)                                   # creates `gl`
+c(loci = nLoc(gl), individuals = nInd(gl))
+```
+
+# 3. Quality control
+
+Call rate, minor allele frequency and heterozygosity of the unfiltered data.
+
+```{r qc, results="hide"}
+gl.report.callrate(gl)
+gl.report.maf(gl)
+gl.report.heterozygosity(gl)
+```
+
+# 4. Filtering
+
+LD is estimated best from well-called, common SNPs, so three filters are applied before mapping:
+
+* **Heterozygosity excess.** In inbred lines a SNP should be mostly homozygous. For every SNP
+  the number of heterozygotes is tested (binomial, one-sided) against the expectation for
+  inbreeding coefficient `F = params$het_f`; SNPs with a significant excess after Bonferroni
+  correction are removed (typically paralogous loci or mis-calls).
+* **Call rate** >= `params$callrate`.
+* **MAF** >= `params$maf`. Rare alleles cannot reach high r², so they are poorly placed anyway.
+
+```{r filter}
+het_excess <- function(glp, f = 0.95) {
+  m  <- as.matrix(glp)
+  n0 <- colSums(m == 0, na.rm = TRUE)
+  n1 <- colSums(m == 1, na.rm = TRUE)
+  n2 <- colSums(m == 2, na.rm = TRUE)
+  n  <- n0 + n1 + n2
+  q  <- (n1 + 2 * n2) / (2 * n); p <- 1 - q
+  e1 <- 2 * p * q * (1 - f)                              # expected Aa frequency under F
+  pv <- pbinom(n1 - 1, n, e1, lower.tail = FALSE)        # P(X >= n1)
+  pv[!(p * q > 0)] <- 1                                  # monomorphic
+  pv
+}
+
+pops <- seppop(gl)
+pmat <- sapply(pops, het_excess, f = params$het_f)       # loci x populations
+padj <- apply(pmat, 2, p.adjust, method = "bonferroni")  # "BH" is less strict
+bad  <- rowSums(padj < 0.05) > 0                         # fail in any pop; use >= 2 for leniency
+
+n.start <- nLoc(gl)
+gl.f <- gl.keep.loc(gl, loc.list = locNames(gl)[!bad], verbose = 0);  n.het <- nLoc(gl.f)
+gl.f <- gl.filter.callrate(gl.f, threshold = params$callrate, verbose = 0); n.cr <- nLoc(gl.f)
+gl.f <- gl.filter.maf(gl.f, threshold = params$maf, verbose = 0);      n.maf <- nLoc(gl.f)
+
+knitr::kable(data.frame(
+  step = c("Start", "Heterozygosity excess removed", paste("Call rate >=", params$callrate),
+           paste("MAF >=", params$maf)),
+  loci = c(n.start, n.het, n.cr, n.maf)), caption = "Loci remaining after each filter")
+```
+
+MAF versus heterozygous proportion of the retained SNPs (inbred lines: heterozygous
+proportion should stay low):
+
+```{r maf-het}
+lm.f <- gl.f@other$loc.metrics
+ggplot(data.frame(MAF = lm.f$maf, HetProp = lm.f$FreqHets), aes(MAF, HetProp)) +
+  geom_point(alpha = 0.5, color = "steelblue") +
+  labs(title = "MAF vs heterozygous proportion (filtered SNPs)",
+       x = "Minor allele frequency (MAF)", y = "Heterozygous proportion") +
+  theme_minimal()
+```
+
+# 5. Anchors: SNPs with a physical position
+
+DArT stores one set of alignment columns (`Chrom_`, `ChromPos_`, `AlnCnt_`, `AlnEvalue_`) per
+reference genome. `ref` selects the genome and only needs to be a unique prefix. The available
+genomes can be listed with:
+
+```{r refs}
+anchormap:::.dart_refs(gl.f)
+```
+
+Anchors are SNPs that align to **one** place (`AlnCnt == 1`) with E-value <=
+`params$max_evalue`. `shorten_chrom()` turns the long NCBI sequence names into `chr01`,
+`chr02`, ...; names without a chromosome number (scaffolds) are left as they are.
+
+```{r anchors}
+anchors <- gl.anchors(gl.f, ref = params$ref, unique.only = params$unique_only,
+                      max.evalue = params$max_evalue, chrom.fun = shorten_chrom)
+knitr::kable(as.data.frame(table(Chromosome = anchors$chrom), responseName = "Anchors"),
+             caption = paste(nrow(anchors), "anchors in", params$ref))
+```
+
+> **Coordinates.** Positions refer to the chosen reference genome (`params$ref`). If the study
+> species differs from the reference, inferred positions are comparative (syntenic)
+> coordinates, not coordinates in the study species.
+
+Chromosomes or scaffolds with fewer than `params$min_anchors` anchors are ignored as candidate
+chromosomes in the next step.
+
+# 6. Place the unassigned SNPs
+
+Every SNP that is not an anchor is placed by LD with the anchors:
+
+* **Chromosome.** The score of a chromosome is the mean of the `top_k` highest r² values between
+  the SNP and the anchors on that chromosome. A chromosome *qualifies* if its score beats the
+  `null_q` quantile of the same score for anchors from *other* chromosomes (an empirical null that
+  absorbs population structure). The best chromosome wins unless the runner-up is within
+  `margin` (in r² units); then the SNP is **ambiguous**. SNPs with no qualifying chromosome are
+  **unlinked**.
+* **Position.** The physical position that best matches the LD-decay curve fitted from anchor
+  pairs.
+
+```{r map}
+res <- gl.map.unassigned(
+  gl.f, ref = params$ref, method = "ld",
+  unique.only = params$unique_only, max.evalue = params$max_evalue,
+  chrom.fun = shorten_chrom, min.anchors = params$min_anchors,
+  null.q = params$null_q, top.k = params$top_k, margin = params$margin,
+  resolve.ambiguous = params$resolve_ambiguous, verbose = 0)
+res
+```
+
+First rows of the placement table (full column guide in section 10):
+
+```{r placements-head}
+cols <- c("marker", "status", "chrom", "top_chrom", "pos_bp", "chrom_score",
+          "second_chrom", "second_score", "best_r2", "nearest_anchor", "n_anchors_used")
+knitr::kable(head(res$placements[, cols], 10), digits = 3)
+```
+
+# 7. Results
+
+## LD decay, map and scores
+
+```{r plots, fig.height=6}
+plot(res, "decay")    # r^2 between anchor pairs vs distance, with the fitted curve
+plot(res, "map")      # anchors (grey) and placed SNPs (red) along each chromosome
+plot(res, "scores")   # chromosome score for assigned / ambiguous / unlinked SNPs
+```
+
+The grey dashed line in the decay plot is the baseline r² (LD between unlinked loci,
+caused by population structure). The fitted `d0` is the distance at which the LD above baseline
+has halved; SNPs farther than a few times `d0` from every anchor can rarely be placed.
+
+## Placement summary by chromosome
+
+```{r summary}
+pl <- res$placements
+pl$cand <- ifelse(pl$status == "unlinked", "none", pl$top_chrom)
+knitr::kable(as.data.frame.matrix(table(Chromosome = pl$cand, Status = pl$status)),
+             caption = "Status by (best candidate) chromosome")
+```
+
+## Ambiguous SNPs
+
+Which chromosome pairs are confused? Recurring pairs indicate linked chromosomes (population
+structure) or homeologous sequence; a small score gap means the call was close.
+
+```{r ambiguous}
+amb <- subset(pl, status == "ambiguous")
+pairs <- as.data.frame(sort(table(paste(amb$top_chrom, "vs", amb$second_chrom)), decreasing = TRUE))
+knitr::kable(head(pairs, 12), col.names = c("Chromosome pair", "SNPs"))
+summary(amb$chrom_score - amb$second_score)   # score gap between best and runner-up
+```
+
+## The combined map
+
+`res$map` lists every SNP (anchors + inferred); `res$gl` is the genlight with `MapChrom`,
+`MapPos`, `MapSource` and `MapStatus` added to `gl@other$loc.metrics`.
+
+* `MapSource`: `anchor` (known position), `inferred` (confident placement), `tentative`
+  (ambiguous SNP given its best-scoring chromosome; the top candidate is only about as reliable as
+  a coin flip between the two close chromosomes, so filter these out for analyses that need
+  confident positions), or `NA` (not placed).
+
+```{r use}
+knitr::kable(head(res$map), digits = 1)
+lmet <- res$gl@other$loc.metrics
+table(MapSource = lmet$MapSource, useNA = "ifany")
+
+ggplot(data.frame(MAF = lmet$maf, HetProp = lmet$FreqHets, Source = lmet$MapSource),
+       aes(MAF, HetProp, colour = Source)) +
+  geom_point(alpha = 0.4) + theme_minimal() +
+  labs(title = "MAF vs heterozygous proportion by map source")
+```
+
+```{r export}
+dir.create(params$out_dir, showWarnings = FALSE, recursive = TRUE)
+write.csv(res$map, file.path(params$out_dir, "snp_map_anchormap.csv"), row.names = FALSE)
+write.csv(res$placements, file.path(params$out_dir, "placements_detail.csv"), row.names = FALSE)
+saveRDS(res$gl, file.path(params$out_dir, "gl_mapped.rds"))
+list.files(params$out_dir)
+```
+
+# 8. Validation: hide known anchors and re-place them
+
+Anchors have known positions, so they can be used to measure accuracy: hide 20% of them,
+place them using the remaining anchors, and compare. This is the right way to choose
+`null_q`, `top_k` and `margin`.
+
+* `assigned` / `ambiguous`: fraction of hidden anchors given a confident / ambiguous call.
+* `precision`: fraction of *assigned* anchors placed on the correct chromosome.
+* `med.err.Mb`: median position error of the assigned anchors.
+
+Results are averaged over three random hold-outs. Hidden anchors tend to be better-aligned than
+the SNPs you actually want to place, so expect real precision to be somewhat lower.
+
+```{r validate-setup, eval=params$validate}
+geno <- t(as.matrix(gl.f)); rownames(geno) <- locNames(gl.f)
+avg <- function(d, by) aggregate(
+  cbind(assigned, ambiguous, precision, med.err.Mb) ~ ., data = d[, c(by, "assigned", "ambiguous", "precision", "med.err.Mb")],
+  FUN = mean)
+```
+
+## Stringency (`null_q`) and `top_k`
+
+```{r validate-null, eval=params$validate}
+grid1 <- expand.grid(null.q = c(0.5, 0.7, 0.8, 0.9, 0.95, 0.99), top.k = c(1, 2, 3),
+                     margin = params$margin)
+v1 <- validate_anchors(geno, anchors, holdout = 0.2, seeds = 1:3,
+                       min.anchors = params$min_anchors, grid = grid1)
+s1 <- avg(v1, c("null.q", "top.k"))
+knitr::kable(s1, digits = 3)
+ggplot(s1, aes(assigned, precision, colour = factor(top.k), label = null.q)) +
+  geom_path() + geom_point() + geom_text(vjust = -0.7, size = 3, show.legend = FALSE) +
+  labs(x = "Fraction assigned", y = "Precision (assigned on correct chromosome)",
+       colour = "top.k", title = "Yield vs accuracy (labels = null.q)") +
+  theme_minimal()
+```
+
+## Margin
+
+`margin` decides how close two chromosomes may be before a SNP is called ambiguous. Smaller
+margins convert ambiguous SNPs to assigned ones, at some cost in precision.
+
+```{r validate-margin, eval=params$validate}
+grid2 <- expand.grid(null.q = params$null_q, top.k = params$top_k,
+                     margin = c(0.1, 0.05, 0.03, 0.01))
+v2 <- validate_anchors(geno, anchors, seeds = 1:3, min.anchors = params$min_anchors, grid = grid2)
+knitr::kable(avg(v2, "margin"), digits = 3)
+```
+
+## Where do errors and failures come from?
+
+Using the settings from `params`, look at the markers one by one: which chromosomes are
+confused, and how yield depends on MAF and on the distance to the nearest anchor.
+
+```{r validate-details, eval=params$validate}
+grid3 <- data.frame(null.q = params$null_q, top.k = params$top_k, margin = params$margin)
+v3 <- validate_anchors(geno, anchors, seeds = 1:3, min.anchors = params$min_anchors,
+                       grid = grid3, details = TRUE)
+mk <- v3$markers
+mk$assigned <- mk$status == "assigned"
+wrong <- subset(mk, assigned & chrom != true.chrom)
+cat("Wrong chromosome calls:", nrow(wrong), "of", sum(mk$assigned), "assigned\n")
+if (nrow(wrong)) print(table(truth = wrong$true.chrom, called = wrong$chrom))
+
+knitr::kable(aggregate(assigned ~ cut(dist.nearest / 1e6, c(0, .1, .5, 1, 2, 5, Inf)), mk, mean),
+             col.names = c("Distance to nearest anchor (Mb)", "Fraction assigned"), digits = 2)
+knitr::kable(aggregate(assigned ~ cut(maf, c(0, .05, .1, .2, .5)), mk, mean),
+             col.names = c("MAF", "Fraction assigned"), digits = 2)
+```
+
+# 9. Tuning guide
+
+| Symptom | What to try |
+|---|---|
+| Most SNPs `unlinked` | Lower `top_k` to 2 (or 1); add anchors (`unique_only: false`, larger `max_evalue`, build anchors before MAF/call-rate filtering); check that `d0` (decay plot) is not tiny |
+| Many `ambiguous` SNPs | Raise `null_q` (0.8 to 0.99) so fewer chromosomes qualify; lower `margin` to 0.03-0.05; check the chromosome pairs table for linked chromosomes |
+| Precision too low | Raise `null_q`; raise `top_k`; filter rare/poorly called SNPs harder; consider adjusting genotypes for population structure |
+| Tentative SNPs wrong half the time | Expected for ambiguous calls; set `resolve_ambiguous: false` or exclude `MapSource == "tentative"` |
+| Chromosomes missing from the map | Lower `min_anchors` (chromosomes with fewer anchors are dropped) |
+
+Details: `docs/TUNING.md` in the package.
+
+# 10. Output column guide
+
+| Column | Meaning |
+|---|---|
+| `status` | `assigned` (confident), `ambiguous` (two chromosomes too close), `unlinked` (no chromosome beats the null) |
+| `chrom`, `pos_bp` | Chromosome and position; for `ambiguous` SNPs only filled when `resolve_ambiguous = TRUE` |
+| `top_chrom` | Best-scoring candidate chromosome (always filled, even if unlinked) |
+| `chrom_score` | Mean of the `top_k` highest r² to anchors on `top_chrom` |
+| `second_chrom`, `second_score` | Runner-up chromosome and its score |
+| `best_r2`, `nearest_anchor` | Highest r² to an anchor on the chosen chromosome and that anchor |
+| `n_anchors_used` | Anchors on the chosen chromosome with r² above the baseline |
+| `cm`, `best_lod` | Only filled by the linkage method (biparental populations) |
+
+# Session info
+
+```{r session}
+sessionInfo()
+```
